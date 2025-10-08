@@ -1,518 +1,616 @@
-// LiveInterpretationPage.jsx - FIXED VERSION
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useSimpleWebSocket } from '../hooks/useSimpleWebSocket';
+import { useState, useEffect, useRef } from 'react';
 import './LiveInterpretationPage.css';
 
-const LiveInterpretationPage = () => {
-  const [sessionId] = useState(() => `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`);
-  const [connectionAttempted, setConnectionAttempted] = useState(false);
-  
-  // States for detected words and streaming
-  const [detectedWords, setDetectedWords] = useState([]);
-  const [lastPrediction, setLastPrediction] = useState(null);
-  const [finalSentence, setFinalSentence] = useState('');
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [cameraError, setCameraError] = useState(null);
-
-  // Camera refs
-  const videoRef = useRef(null);
-  const canvasRef = useRef(null);
-  const streamRef = useRef(null);
-  const intervalRef = useRef(null);
-
-  // FIX: Add streaming ref to avoid closure issues
-  const isStreamingRef = useRef(false);
-
-  // WebSocket connection
-  const {
-    isConnected,
-    messages,
-    error: wsError,
-    connect,
-    disconnect,
-    sendMessage
-  } = useSimpleWebSocket();
-
-  // Connect WebSocket once on component mount
-  useEffect(() => {
-    if (!connectionAttempted) {
-      console.log('🔌 Connecting to SignFlow AI backend...');
-      setConnectionAttempted(true);
-      connect();
-    }
+function LiveInterpretationPage() {
+    const [socket, setSocket] = useState(null);
+    const [isConnected, setIsConnected] = useState(false);
+    const [connectionError, setConnectionError] = useState('');
     
-    return () => {
-      console.log('🧹 Cleaning up...');
-      stopCamera();
-      disconnect();
-    };
-  }, []);
+    const [cameraStream, setCameraStream] = useState(null);
+    const [cameraError, setCameraError] = useState('');
+    const [isCameraActive, setIsCameraActive] = useState(false);
+    const [cameraRetrying, setCameraRetrying] = useState(false);
+    const [videoLoaded, setVideoLoaded] = useState(false);
+    const [videoError, setVideoError] = useState('');
+    
+    const [cleanVideo, setCleanVideo] = useState(null);
+    const [allPredictions, setAllPredictions] = useState([]);
+    const [completeSentence, setCompleteSentence] = useState('');
+    const [wordCount, setWordCount] = useState(0);
+    const [modeInfo, setModeInfo] = useState({
+        fingerspelling_mode: true,
+        number_mode: false,
+        draw_landmarks: true
+    });
+    
+    const videoRef = useRef(null);
+    const canvasRef = useRef(null);
+    const reconnectTimeoutRef = useRef(null);
+    const frameIntervalRef = useRef(null);
 
-  // Monitor isStreaming state changes
-  useEffect(() => {
-    console.log('🔄 isStreaming state changed to:', isStreaming);
-    // FIX: Update ref whenever state changes
-    isStreamingRef.current = isStreaming;
-  }, [isStreaming]);
-
-  // Listen for backend messages
-  useEffect(() => {
-    if (messages.length > 0) {
-      const lastMessage = messages[messages.length - 1];
-      console.log('📨 Processing message:', lastMessage.type);
-      
-      switch (lastMessage.type) {
-        case 'session_connected':
-          console.log('✅ Session connected to backend');
-          break;
-          
-        case 'session_started':
-          console.log('▶️ Backend session started');
-          // FIX: Ensure streaming stays true
-          if (!isStreamingRef.current) {
-            console.log('🔄 Backend confirmed - ensuring streaming is active');
-            setIsStreaming(true);
-            isStreamingRef.current = true;
-          }
-          break;
-          
-        case 'session_stopped':
-          console.log('⏹️ Backend session stopped');
-          setDetectedWords([]);
-          setIsStreaming(false);
-          isStreamingRef.current = false;
-          break;
-          
-        case 'word_detected':
-          console.log('🎯 Word detected:', lastMessage.word);
-          setLastPrediction({
-            word: lastMessage.word,
-            confidence: lastMessage.confidence,
-            model_used: lastMessage.model_used || 'Working Demo'
-          });
-          setDetectedWords(lastMessage.current_words || []);
-          break;
-          
-        case 'sentence_completed':
-          console.log('✅ Sentence completed:', lastMessage.final_sentence);
-          setFinalSentence(lastMessage.final_sentence);
-          setDetectedWords([]);
-          break;
-      }
-    }
-  }, [messages]);
-
-  // Camera functions
-  const startCamera = async () => {
-    try {
-      console.log('🎥 Starting camera...');
-      setCameraError(null);
-      
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          facingMode: 'user'
-        }
-      });
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        streamRef.current = stream;
-        
-        videoRef.current.onloadedmetadata = () => {
-          console.log('📹 Camera ready, starting frame capture...');
-          startFrameCapture();
+    useEffect(() => {
+        const connectWebSocket = () => {
+            try {
+                console.log('🔄 Connecting to ASL Backend...');
+                const ws = new WebSocket('ws://localhost:8000/ws/live_session');
+                
+                ws.onopen = () => {
+                    console.log('✅ Connected to ASL Backend');
+                    setIsConnected(true);
+                    setConnectionError('');
+                    setSocket(ws);
+                };
+                
+                ws.onmessage = (event) => {
+                    const data = JSON.parse(event.data);
+                    
+                    if (data.type === 'connected') {
+                        console.log('🎯 Backend confirmed connection');
+                        setConnectionError('');
+                    } else if (data.type === 'frame_processed') {
+                        setCleanVideo(data.clean_video);
+                        setAllPredictions(data.all_predictions);
+                        setCompleteSentence(data.complete_sentence);
+                        setWordCount(data.word_count);
+                        setModeInfo(data.mode_info);
+                    } else if (data.type === 'command_result') {
+                        setAllPredictions(data.all_predictions);
+                        setCompleteSentence(data.complete_sentence);
+                        setWordCount(data.word_count);
+                        setModeInfo(data.mode_info);
+                    }
+                };
+                
+                ws.onerror = (error) => {
+                    console.error('❌ WebSocket error:', error);
+                    setConnectionError('Backend connection failed. Make sure web_wrapper.py is running.');
+                };
+                
+                ws.onclose = (event) => {
+                    console.log('❌ Disconnected from ASL Backend');
+                    setIsConnected(false);
+                    setSocket(null);
+                    
+                    if (!event.wasClean) {
+                        setConnectionError('Connection lost. Attempting to reconnect...');
+                        reconnectTimeoutRef.current = setTimeout(connectWebSocket, 3000);
+                    }
+                };
+                
+            } catch (error) {
+                console.error('❌ WebSocket connection error:', error);
+                setConnectionError('Failed to connect. Is the backend running?');
+                reconnectTimeoutRef.current = setTimeout(connectWebSocket, 5000);
+            }
         };
-      }
+        
+        connectWebSocket();
+        
+        return () => {
+            if (reconnectTimeoutRef.current) {
+                clearTimeout(reconnectTimeoutRef.current);
+            }
+        };
+    }, []);
 
-      return true;
-    } catch (error) {
-      console.error('❌ Camera error:', error);
-      setCameraError(`Camera error: ${error.message}`);
-      return false;
-    }
-  };
+    const startCamera = async () => {
+        setCameraRetrying(true);
+        setCameraError('');
+        setVideoError('');
+        setVideoLoaded(false);
+        
+        try {
+            console.log('🎥 Requesting camera access...');
+            
+            const stream = await navigator.mediaDevices.getUserMedia({ 
+                video: { 
+                    width: 640, 
+                    height: 480,
+                    facingMode: 'user'
+                } 
+            });
+            
+            console.log('✅ Camera access granted!');
+            
+            if (videoRef.current) {
+                // Complete reset of video element
+                videoRef.current.srcObject = null;
+                videoRef.current.load();
+                
+                // Wait then set the stream
+                setTimeout(async () => {
+                    videoRef.current.srcObject = stream;
+                    videoRef.current.muted = true;
+                    videoRef.current.autoplay = true;
+                    videoRef.current.playsInline = true;
+                    
+                    // Force play and check for content
+                    try {
+                        await videoRef.current.play();
+                        console.log('✅ Video playing');
+                        
+                        // Check for video content repeatedly
+                        const checkVideo = () => {
+                            if (videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
+                                console.log('✅ Video content loaded:', videoRef.current.videoWidth, 'x', videoRef.current.videoHeight);
+                                setVideoLoaded(true);
+                                startFrameCapture();
+                            } else {
+                                console.log('⚠️ Still waiting for video content...');
+                                setTimeout(checkVideo, 500);
+                            }
+                        };
+                        
+                        setTimeout(checkVideo, 1000);
+                        
+                    } catch (playError) {
+                        console.error('❌ Video play failed:', playError);
+                        setVideoError('Click the video area to start');
+                    }
+                }, 200);
+            }
+            
+            setCameraStream(stream);
+            setIsCameraActive(true);
+            setCameraError('');
+            setCameraRetrying(false);
+            
+        } catch (err) {
+            console.error('❌ Camera error:', err);
+            setCameraRetrying(false);
+            
+            let errorMessage = '';
+            switch (err.name) {
+                case 'NotAllowedError':
+                    errorMessage = 'Camera permission denied. Please click Allow when prompted and try again.';
+                    break;
+                case 'NotFoundError':
+                    errorMessage = 'No camera found. Please connect a camera and try again.';
+                    break;
+                case 'NotReadableError':
+                    errorMessage = 'Camera is being used by another application. Close other apps and try again.';
+                    break;
+                case 'OverconstrainedError':
+                    errorMessage = 'Camera constraints not supported. Trying with different settings...';
+                    setTimeout(() => startCameraSimple(), 1000);
+                    return;
+                default:
+                    errorMessage = `Camera error: ${err.message}`;
+            }
+            
+            setCameraError(errorMessage);
+        }
+    };
 
-  const stopCamera = () => {
-    console.log('📹 Stopping camera...');
-    
-    // Stop frame capture
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-    
-    // Stop video stream
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => {
-        track.stop();
-      });
-      streamRef.current = null;
-    }
-    
-    // Clear video element
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-  };
+    const startCameraSimple = async () => {
+        try {
+            console.log('🎥 Trying simplified camera access...');
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            
+            if (videoRef.current) {
+                videoRef.current.srcObject = stream;
+                videoRef.current.muted = true;
+                videoRef.current.autoplay = true;
+                
+                try {
+                    await videoRef.current.play();
+                    setVideoLoaded(true);
+                    startFrameCapture();
+                } catch (playError) {
+                    console.warn('⚠️ Simple video autoplay failed:', playError);
+                    setVideoError('Click video to start');
+                }
+            }
+            
+            setCameraStream(stream);
+            setIsCameraActive(true);
+            setCameraError('');
+            setCameraRetrying(false);
+            setVideoError('');
+            
+        } catch (err) {
+            setCameraError(`Simplified camera access failed: ${err.message}`);
+            setCameraRetrying(false);
+        }
+    };
 
-  const startFrameCapture = () => {
-    console.log('🎬 Starting frame capture for AI processing...');
-    
-    // Capture and send frames every 200ms (5 FPS)
-    intervalRef.current = setInterval(() => {
-      captureAndSendFrame();
-    }, 200);
-  };
+    const forceVideoRefresh = () => {
+        if (videoRef.current && cameraStream) {
+            console.log('🔄 Forcing video refresh...');
+            videoRef.current.srcObject = null;
+            setTimeout(async () => {
+                videoRef.current.srcObject = cameraStream;
+                try {
+                    await videoRef.current.play();
+                    setVideoLoaded(true);
+                    if (!frameIntervalRef.current) {
+                        startFrameCapture();
+                    }
+                } catch (e) {
+                    console.log('Play error:', e);
+                }
+            }, 100);
+        }
+    };
 
-  // FIX: Use ref instead of state for immediate check
-  const captureAndSendFrame = () => {
-    console.log('🎬 captureAndSendFrame called');
-    
-    // FIX: Use ref instead of state to avoid closure issues
-    if (!isStreamingRef.current) {
-        console.log('❌ Not streaming (ref check)');
-        return;
-    }
-    
-    if (!isConnected) {
-        console.log('❌ Not connected');
-        return;
-    }
-    
-    if (!videoRef.current) {
-        console.log('❌ No video element');
-        return;
-    }
-    
-    if (!canvasRef.current) {
-        console.log('❌ No canvas element');
-        return;
-    }
+    const handleVideoClick = async () => {
+        if (videoRef.current && !videoLoaded) {
+            try {
+                await videoRef.current.play();
+                setVideoLoaded(true);
+                if (!frameIntervalRef.current) {
+                    startFrameCapture();
+                }
+            } catch (error) {
+                console.error('Manual play failed:', error);
+            }
+        }
+    };
 
-    try {
+    const debugCamera = async () => {
+        console.log('🔍 Starting camera debug...');
+        
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            
+            console.log('✅ Camera access OK');
+            console.log('📹 Stream tracks:', stream.getVideoTracks());
+            console.log('📹 Video track settings:', stream.getVideoTracks()[0]?.getSettings());
+            
+            if (videoRef.current) {
+                videoRef.current.srcObject = stream;
+                console.log('✅ Video element assigned stream');
+                
+                setTimeout(() => {
+                    console.log('📺 Video element state:', {
+                        videoWidth: videoRef.current.videoWidth,
+                        videoHeight: videoRef.current.videoHeight,
+                        readyState: videoRef.current.readyState,
+                        currentTime: videoRef.current.currentTime
+                    });
+                }, 2000);
+            }
+            
+            setTimeout(() => {
+                stream.getTracks().forEach(track => track.stop());
+                console.log('🛑 Debug stream stopped');
+            }, 5000);
+            
+        } catch (error) {
+            console.error('❌ Debug failed:', error);
+        }
+    };
+
+    const testCameraSimple = async () => {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            
+            const testVideo = document.createElement('video');
+            testVideo.srcObject = stream;
+            testVideo.autoplay = true;
+            testVideo.muted = true;
+            testVideo.style.width = '320px';
+            testVideo.style.height = '240px';
+            testVideo.style.border = '2px solid red';
+            testVideo.style.position = 'fixed';
+            testVideo.style.top = '10px';
+            testVideo.style.right = '10px';
+            testVideo.style.zIndex = '9999';
+            
+            document.body.appendChild(testVideo);
+            
+            setTimeout(() => {
+                stream.getTracks().forEach(track => track.stop());
+                document.body.removeChild(testVideo);
+            }, 5000);
+            
+        } catch (error) {
+            console.error('Simple test failed:', error);
+        }
+    };
+
+    const stopCamera = () => {
+        if (cameraStream) {
+            cameraStream.getTracks().forEach(track => track.stop());
+            setCameraStream(null);
+        }
+        
+        if (frameIntervalRef.current) {
+            clearInterval(frameIntervalRef.current);
+            frameIntervalRef.current = null;
+        }
+        
+        setIsCameraActive(false);
+        setCameraError('');
+        setVideoError('');
+        setVideoLoaded(false);
+        setCleanVideo(null);
+        
+        if (videoRef.current) {
+            videoRef.current.srcObject = null;
+        }
+        
+        console.log('🛑 Camera stopped');
+    };
+
+    const startFrameCapture = () => {
+        if (frameIntervalRef.current) {
+            clearInterval(frameIntervalRef.current);
+        }
+        
+        console.log('🎬 Starting frame capture...');
+        frameIntervalRef.current = setInterval(() => {
+            if (socket && socket.readyState === WebSocket.OPEN && isCameraActive && videoLoaded) {
+                captureAndSendFrame();
+            }
+        }, 100);
+    };
+
+    const captureAndSendFrame = () => {
+        if (!videoRef.current || !canvasRef.current || !socket) return;
+        
         const video = videoRef.current;
         const canvas = canvasRef.current;
-        
-        console.log('🎥 Video ready state:', video.readyState);
-        console.log('🎥 Video dimensions:', video.videoWidth, 'x', video.videoHeight);
-        
-        if (video.videoWidth === 0 || video.videoHeight === 0) {
-            console.log('❌ Video not ready yet');
-            return;
-        }
-        
         const ctx = canvas.getContext('2d');
-
-        // Set canvas size
-        canvas.width = video.videoWidth || 640;
-        canvas.height = video.videoHeight || 480;
         
-        console.log('🎨 Canvas size set to:', canvas.width, 'x', canvas.height);
-
-        // Draw video frame to canvas
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        console.log('🎨 Frame drawn to canvas');
-
-        // Convert to base64
-        const frameData = canvas.toDataURL('image/jpeg', 0.8);
-        console.log('📊 Frame data length:', frameData.length);
+        if (video.videoWidth === 0 || video.videoHeight === 0) return;
         
-        // Send frame to backend
-        const success = sendMessage({
-            type: 'video_frame',
-            frame_data: frameData
-        });
-
-        if (success) {
-            console.log('📤 Frame sent to backend successfully');
-        } else {
-            console.log('❌ Failed to send frame to backend');
+        canvas.width = 640;
+        canvas.height = 480;
+        ctx.drawImage(video, 0, 0, 640, 480);
+        
+        const frameData = canvas.toDataURL('image/jpeg', 0.7);
+        
+        try {
+            socket.send(JSON.stringify({
+                type: 'video_frame',
+                frame_data: frameData
+            }));
+        } catch (error) {
+            console.error('❌ Error sending frame:', error);
         }
-
-    } catch (error) {
-        console.error('❌ Frame capture error:', error);
-    }
-  };
-
-  // Start/Stop session handler
-  const handleStartStopSession = async () => {
-    console.log('🔵 handleStartStopSession called, current isStreaming:', isStreaming);
-    
-    if (!isStreaming) {
-      console.log('🎬 Starting session...');
-      
-      const cameraStarted = await startCamera();
-      console.log('📹 Camera started result:', cameraStarted);
-      
-      if (cameraStarted) {
-        console.log('✅ Setting isStreaming to TRUE');
-        setIsStreaming(true);
-        isStreamingRef.current = true; // FIX: Set ref immediately
-        
-        // Notify backend
-        const messageSent = sendMessage({
-          type: 'start_session',
-          session_type: 'solo'
-        });
-        
-        console.log('📤 Backend message sent:', messageSent);
-        console.log('✅ Session started successfully');
-      } else {
-        console.log('❌ Camera failed to start');
-      }
-      
-    } else {
-      console.log('⏹️ Stopping session...');
-      
-      stopCamera();
-      setIsStreaming(false);
-      isStreamingRef.current = false; // FIX: Clear ref immediately
-      setDetectedWords([]);
-      
-      // Notify backend
-      sendMessage({
-        type: 'stop_session'
-      });
-    }
-  };
-
-  // Complete sentence handler
-  const handleCompleteSentence = () => {
-    if (detectedWords.length > 0) {
-      console.log('📝 Completing sentence...');
-      sendMessage({
-        type: 'complete_sentence'
-      });
-    }
-  };
-
-  // Delete last word handler
-  const handleDeleteLastWord = () => {
-    if (detectedWords.length > 0) {
-      console.log('🗑️ Deleting last word...');
-      sendMessage({
-        type: 'delete_last_word'
-      });
-    }
-  };
-
-  // Keyboard shortcuts
-  useEffect(() => {
-    const handleKeyDown = (event) => {
-      if (!isStreaming) return;
-
-      if (event.key === 'Backspace') {
-        event.preventDefault();
-        handleDeleteLastWord();
-      } else if (event.key === 'Enter') {
-        event.preventDefault();
-        handleCompleteSentence();
-      }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isStreaming, detectedWords]);
+    const sendCommand = (command) => {
+        if (socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({
+                type: 'command',
+                command: command
+            }));
+        } else {
+            setConnectionError('Cannot send command: Not connected to backend');
+        }
+    };
 
-  const error = wsError || cameraError;
+    useEffect(() => {
+        return () => {
+            stopCamera();
+            if (reconnectTimeoutRef.current) {
+                clearTimeout(reconnectTimeoutRef.current);
+            }
+        };
+    }, []);
 
-  return (
-    <div className="live-interpretation-page">
-      <div className="page-header">
-        <h1>Solo Live Interpretation</h1>
-        <p>Practice sign language with real-time AI feedback</p>
-        
-        {/* Connection Status */}
-        <div className={`connection-status-bar ${isConnected ? 'connected' : 'disconnected'}`}>
-          <span className="status-indicator">
-            {isConnected ? '🟢 Connected to AI Backend' : '🔴 Connecting to AI Backend...'}
-          </span>
-          {lastPrediction && (
-            <span className="model-info">
-              Model: {lastPrediction.model_used}
-            </span>
-          )}
-        </div>
-      </div>
+    const getSentenceText = () => {
+        if (completeSentence) return completeSentence;
+        if (isCameraActive) return 'Make ASL gestures to build a sentence...';
+        return 'Start camera to begin recognition';
+    };
 
-      <div className="content-grid">
-        {/* Left Panel - Camera */}
-        <div className="left-panel">
-          <div className="video-container">
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`video-feed ${isStreaming ? 'streaming' : 'inactive'}`}
-            />
+    const getProcessingText = () => {
+        if (!isConnected) return 'Connect to backend first';
+        if (!isCameraActive) return 'Start camera to see ASL processing';
+        return 'Waiting for processing...';
+    };
+
+    const getPredictionsText = () => {
+        if (isCameraActive) return 'Waiting for ASL gestures...';
+        return 'Start camera to see predictions';
+    };
+
+    return (
+        <div className="live-interpretation-page">
+            <h1>🤖 Live ASL Recognition</h1>
+            
+            <div className="status-section">
+                <div className={`status-item ${isConnected ? 'connected' : 'disconnected'}`}>
+                    Backend: <span>
+                        {isConnected ? '🟢 Connected' : '🔴 Disconnected'}
+                    </span>
+                </div>
+                <div className={`status-item ${isCameraActive ? 'connected' : 'disconnected'}`}>
+                    Camera: <span>
+                        {isCameraActive ? '🟢 Active' : '🔴 Inactive'}
+                    </span>
+                </div>
+                <div className={`status-item ${videoLoaded ? 'connected' : 'disconnected'}`}>
+                    Video: <span>
+                        {videoLoaded ? '🟢 Loaded' : '🔄 Loading'}
+                    </span>
+                </div>
+                <div className="status-item">
+                    Mode: {modeInfo.fingerspelling_mode ? '🔤 Fingerspelling' : '🗣️ Gloss'}
+                </div>
+                <div className="status-item">
+                    Numbers: {modeInfo.number_mode ? '🔢 ON' : '❌ OFF'}
+                </div>
+                <div className="status-item">
+                    Words: <span style={{color: '#4CAF50', fontWeight: 'bold'}}>{wordCount}</span>
+                </div>
+            </div>
+            
+            {connectionError && (
+                <div className="error-message">
+                    ⚠️ {connectionError}
+                    <br />
+                    <small>Make sure to run: <code>python web_wrapper.py</code> in your backend folder</small>
+                </div>
+            )}
+            
+            {cameraError && (
+                <div className="error-message">
+                    📷 {cameraError}
+                </div>
+            )}
+            
+            {videoError && (
+                <div className="error-message">
+                    📺 {videoError}
+                </div>
+            )}
+            
+            <div className="camera-controls">
+                {!isCameraActive ? (
+                    <button 
+                        onClick={startCamera} 
+                        disabled={cameraRetrying}
+                        className="camera-btn start-camera"
+                    >
+                        {cameraRetrying ? '🔄 Starting Camera...' : '🎥 Start Camera'}
+                    </button>
+                ) : (
+                    <button 
+                        onClick={stopCamera}
+                        className="camera-btn stop-camera"
+                    >
+                        🛑 Stop Camera
+                    </button>
+                )}
+            </div>
+            
+            <div className="debug-section" style={{textAlign: 'center', marginBottom: '20px'}}>
+                <button onClick={debugCamera} className="debug-btn" style={{margin: '0 10px'}}>
+                    🔍 Debug Camera
+                </button>
+                <button onClick={testCameraSimple} className="debug-btn" style={{margin: '0 10px'}}>
+                    🎥 Simple Test
+                </button>
+                <button onClick={forceVideoRefresh} className="debug-btn" style={{margin: '0 10px'}}>
+                    🔄 Refresh Video
+                </button>
+            </div>
+            
+            {isCameraActive && (
+                <div className="controls-section">
+                    <button onClick={() => sendCommand('toggle_fingerspelling')}>
+                        🔤 Toggle Mode (K)
+                    </button>
+                    <button onClick={() => sendCommand('toggle_number')}>
+                        🔢 Numbers (L)
+                    </button>
+                    <button onClick={() => sendCommand('clear')}>
+                        🗑️ Clear All (V)
+                    </button>
+                    <button onClick={() => sendCommand('delete_last')}>
+                        ⌫ Delete Last
+                    </button>
+                </div>
+            )}
+            
+            <div className="video-section">
+                <div className="camera-container">
+                    <h3>📹 Your Camera</h3>
+                    {isCameraActive ? (
+                        <div className="video-wrapper">
+                            <video 
+                                ref={videoRef} 
+                                autoPlay 
+                                muted 
+                                playsInline
+                                width="640" 
+                                height="480"
+                                onClick={handleVideoClick}
+                                style={{
+                                    maxWidth: '100%',
+                                    height: 'auto',
+                                    backgroundColor: '#000',
+                                    border: videoLoaded ? '3px solid #4CAF50' : '3px solid #ff9800',
+                                    cursor: videoLoaded ? 'default' : 'pointer'
+                                }}
+                            />
+                            <div className="video-debug">
+                                Status: {videoLoaded ? '🟢 Video Loaded' : '🔄 Click video area if stuck loading'}
+                                {videoError && <span style={{color: '#f44336'}}> | {videoError}</span>}
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="camera-placeholder">
+                            <div className="placeholder-content">
+                                <h4>Camera Not Active</h4>
+                                <p>Click Start Camera to begin ASL recognition</p>
+                            </div>
+                        </div>
+                    )}
+                </div>
+                
+                <div className="processed-container">
+                    <h3>🎯 ASL Processing</h3>
+                    {cleanVideo && isCameraActive ? (
+                        <div className="processed-wrapper">
+                            <img 
+                                src={cleanVideo} 
+                                alt="Processed with landmarks" 
+                                width="640" 
+                                height="480"
+                                style={{
+                                    maxWidth: '100%',
+                                    height: 'auto',
+                                    border: '3px solid #764ba2'
+                                }}
+                            />
+                            <div className="processing-debug">
+                                📊 Processing Active - Landmarks & Predictions
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="processing-placeholder">
+                            <div className="placeholder-content">
+                                {isConnected && isCameraActive ? (
+                                    <>
+                                        <div className="loading-spinner"></div>
+                                        <p>Processing video with your cv2main.py models...</p>
+                                    </>
+                                ) : (
+                                    <>
+                                        <h4>Ready for Processing</h4>
+                                        <p>{getProcessingText()}</p>
+                                    </>
+                                )}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </div>
             
             <canvas ref={canvasRef} style={{ display: 'none' }} />
             
-            {!isStreaming && (
-              <div className="video-overlay">
-                <div className="overlay-content">
-                  <h3>📹 Camera Feed</h3>
-                  <p>Click "Start Session" to begin</p>
+            <div className="predictions-section">
+                <div className="sentence-display">
+                    <h3>📝 Complete Sentence:</h3>
+                    <div className="sentence-text">
+                        {getSentenceText()}
+                    </div>
                 </div>
-              </div>
-            )}
-
-            {isStreaming && (
-              <div className="streaming-overlay">
-                <div className="recording-indicator">
-                  <span className="red-dot"></span>
-                  <span>LIVE</span>
+                
+                <div className="words-display">
+                    <h4>🔤 Individual Words ({wordCount}):</h4>
+                    <div className="words-list">
+                        {allPredictions.length > 0 ? (
+                            allPredictions.map((prediction, index) => (
+                                <span key={index} className="word-chip">
+                                    {prediction}
+                                </span>
+                            ))
+                        ) : (
+                            <div className="no-predictions">
+                                {getPredictionsText()}
+                            </div>
+                        )}
+                    </div>
                 </div>
-                {lastPrediction && (
-                  <div className="prediction-overlay">
-                    <span className="confidence-badge">
-                      {(lastPrediction.confidence * 100).toFixed(1)}%
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Controls */}
-          <div className="controls-section">
-            <div className="main-controls">
-              <button 
-                className={`session-btn ${isStreaming ? 'stop' : 'start'}`}
-                onClick={handleStartStopSession}
-                disabled={!isConnected}
-              >
-                {isStreaming ? '⏹️ Stop Session' : '▶️ Start Session'}
-              </button>
-
-              <button 
-                className="complete-btn"
-                onClick={handleCompleteSentence}
-                disabled={!isStreaming || detectedWords.length === 0}
-              >
-                ✅ Complete ({detectedWords.length})
-              </button>
-
-              <button 
-                className="delete-btn"
-                onClick={handleDeleteLastWord}
-                disabled={!isStreaming || detectedWords.length === 0}
-              >
-                🗑️ Delete Last
-              </button>
             </div>
-
-            {/* Debug Info */}
-            <div className="debug-info">
-              <div className="debug-item">
-                <span>Connection:</span>
-                <span className={isConnected ? 'success' : 'error'}>
-                  {isConnected ? 'Connected' : 'Disconnected'}
-                </span>
-              </div>
-              <div className="debug-item">
-                <span>Streaming:</span>
-                <span className={isStreaming ? 'success' : 'inactive'}>
-                  {isStreaming ? 'Active' : 'Inactive'}
-                </span>
-              </div>
-              <div className="debug-item">
-                <span>Words:</span>
-                <span>{detectedWords.length}</span>
-              </div>
-            </div>
-
-            {/* Error Display */}
-            {error && (
-              <div className="error-section">
-                <div className="error-message">
-                  <span className="error-icon">⚠️</span>
-                  <span className="error-text">{error}</span>
-                </div>
-              </div>
-            )}
-          </div>
         </div>
-
-        {/* Right Panel - Results */}
-        <div className="right-panel">
-          {/* Detected Signs */}
-          <div className="output-section">
-            <div className="section-header">
-              <h3>🎯 Detected Signs</h3>
-              <span className="word-counter">{detectedWords.length} words</span>
-            </div>
-            
-            <div className="detected-signs-container">
-              {detectedWords.length > 0 ? (
-                <div className="word-tokens">
-                  {detectedWords.map((word, index) => (
-                    <span 
-                      key={`${word}-${index}-${Date.now()}`} 
-                      className={`word-token ${index === detectedWords.length - 1 ? 'latest' : ''}`}
-                    >
-                      {word}
-                      {index === detectedWords.length - 1 && lastPrediction && (
-                        <span className="confidence-indicator">
-                          {(lastPrediction.confidence * 100).toFixed(0)}%
-                        </span>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <div className="placeholder-content">
-                  <div className="placeholder-icon">👋</div>
-                  <p>Waiting for signs...</p>
-                  <small>Start signing to see predictions</small>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Final Sentence */}
-          <div className="output-section">
-            <div className="section-header">
-              <h3>📝 Final Sentence</h3>
-            </div>
-            
-            <div className="final-sentence-container">
-              {finalSentence ? (
-                <div className="sentence-result">
-                  <div className="sentence-text">
-                    <span className="quote-mark">"</span>
-                    {finalSentence}
-                    <span className="quote-mark">"</span>
-                  </div>
-                  
-                  <div className="sentence-actions">
-                    <button 
-                      className="copy-btn"
-                      onClick={() => {
-                        navigator.clipboard.writeText(finalSentence);
-                        console.log('📋 Copied to clipboard');
-                      }}
-                    >
-                      📋 Copy
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="placeholder-content">
-                  <div className="placeholder-icon">✨</div>
-                  <p>Completed sentences appear here</p>
-                  <small>Press Enter to complete sentence</small>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
+    );
+}
 
 export default LiveInterpretationPage;
